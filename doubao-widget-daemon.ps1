@@ -203,6 +203,7 @@ $CheckinJs = @'
 
 $script:CheckinHandled = ''      # 已处理完成的日期（yyyy-MM-dd）
 $script:CheckinTries = 0
+$script:CheckinTryDate = ''      # 失败计数所属日期，跨天清零
 $script:CheckinNext = [DateTime]::MinValue
 
 function Get-CheckinVersionCode($list) {
@@ -1310,6 +1311,10 @@ while ($true) {
         if ($script:CheckinHandled -eq $todayStr) {
             $script:CheckinNext = $dueNext
         } else {
+            if ($script:CheckinTryDate -ne $todayStr) {
+                $script:CheckinTryDate = $todayStr
+                $script:CheckinTries = 0
+            }
             $r = Invoke-DoubaoCheckin $list
             if ($r.State -eq 'claimed') {
                 Write-Log ('checkin -> claimed +' + $r.Reward + ' 天=' + $r.Days + ' 累计=' + $r.Total)
