@@ -13,6 +13,7 @@ daemon.lock
 daemon.pause
 command.txt
 daily-usage.json
+checkin.json
 quota-history.csv
 dashboard.html
 backup-*/

@@ -2,5 +2,8 @@
   "aid": "",
   "scale": 1,
   "alert_pct": 20,
-  "quiet_hours": ""
+  "quiet_hours": "",
+  "checkin": true,
+  "checkin_hour": 8,
+  "checkin_version_code": 0
 }

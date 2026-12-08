@@ -16,6 +16,7 @@ $lockF       = Join-Path $here 'daemon.lock'
 $posF        = Join-Path $here 'widget-pos.json'
 $pauseF      = Join-Path $here 'daemon.pause'
 $cmdF        = Join-Path $here 'command.txt'
+$checkinF    = Join-Path $here 'checkin.json'
 $dashF       = Join-Path $here 'dashboard.html'
 $reportF     = Join-Path $here 'weekly-report.md'
 $CdpList     = 'http://127.0.0.1:9222/json/list'
@@ -106,6 +107,9 @@ $script:Aid = ''
 $script:Scale = 1.0
 $script:AlertPct = 20
 $script:ConfigQuiet = ''
+$script:CheckinEnabled = $true
+$script:CheckinHour = 8
+$script:CheckinVerCode = 0
 $cfgF = Join-Path $here 'config.json'
 if (Test-Path -LiteralPath $cfgF) {
     try {
@@ -114,8 +118,12 @@ if (Test-Path -LiteralPath $cfgF) {
         if ($null -ne $cfg.scale) { $script:Scale = [double]$cfg.scale }
         if ($null -ne $cfg.alert_pct) { $script:AlertPct = [double]$cfg.alert_pct }
         if ($cfg.quiet_hours) { $script:ConfigQuiet = [string]$cfg.quiet_hours }
+        if ($null -ne $cfg.checkin) { $script:CheckinEnabled = [bool]$cfg.checkin }
+        if ($null -ne $cfg.checkin_hour) { $script:CheckinHour = [int]$cfg.checkin_hour }
+        if ($null -ne $cfg.checkin_version_code) { $script:CheckinVerCode = [int]$cfg.checkin_version_code }
     } catch { }
 }
+if ($script:CheckinHour -lt 0 -or $script:CheckinHour -gt 23) { $script:CheckinHour = 8 }
 if (-not $script:Aid -and $env:DOUBAO_AID) { $script:Aid = [string]$env:DOUBAO_AID }
 
 $QuotaBase = 'https://www.doubao.com/alice/commerce/sale/subscription/overview/?aid=__AID__&device_platform=web&doubao_device_platform=web&language=zh&region=CN&sys_region=CN&samantha_web=1&web_platform=desktop&use-olympus-account=1&pc_version=2.38.12'
@@ -154,6 +162,156 @@ function Format-Amount([string]$s) {
 }
 
 # 窗口重置倒计时：end_time 是毫秒时间戳
+# ---------- 豆包每日签到 ----------
+# 复用 doubao.com 页面上下文的登录态，先查活动详情，未签到则调领取接口
+# 状态落盘 checkin.json：记录当天是否已处理，避免重复请求
+$CheckinJs = @'
+(async () => {
+  const qs = '__QS__';
+  const post = async (url, body) => {
+    const r = await fetch('https://www.doubao.com' + url + '?' + qs, {
+      method: 'POST', credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    return { status: r.status, text: await r.text() };
+  };
+  try {
+    const d = await post('/alice/ug/campaign/v3/detail/', { campaign_group_code: 'pc_incentive_task_mvp_v3' });
+    let o;
+    try { o = JSON.parse(d.text); } catch (e) { return JSON.stringify({ state: 'bad', http: d.status, text: d.text.slice(0, 200) }); }
+    if (o.code !== 0) { return JSON.stringify({ state: 'error', code: o.code, message: o.msg || o.message || '' }); }
+    const task = (o.data.tasks || []).filter(t => t.task_kind === 'daily_signin')[0];
+    if (!task) { return JSON.stringify({ state: 'no-task' }); }
+    const dc = task.daily_checkin || {};
+    const total = o.data.progress ? o.data.progress.total_amount : 0;
+    if (dc.checked_in_today) {
+      return JSON.stringify({ state: 'already', days: dc.continuous_days, reward: dc.reward ? dc.reward.reward_amount : 0, total: total });
+    }
+    const c = await post('/alice/ug/campaign/landing/checkin', { scene: 'pc_incentive_task_mvp_v3' });
+    let co;
+    try { co = JSON.parse(c.text); } catch (e) { return JSON.stringify({ state: 'bad', http: c.status, text: c.text.slice(0, 200) }); }
+    if (co.code !== 0) { return JSON.stringify({ state: 'error', code: co.code, message: co.msg || co.message || '' }); }
+    const cd = co.data || {};
+    return JSON.stringify({
+      state: cd.idempotent ? 'already' : 'claimed',
+      days: cd.continuous_days, reward: cd.reward_amount, total: total
+    });
+  } catch (e) { return JSON.stringify({ state: 'error', message: e.message }); }
+})()
+'@
+
+$script:CheckinHandled = ''      # 已处理完成的日期（yyyy-MM-dd）
+$script:CheckinTries = 0
+$script:CheckinNext = [DateTime]::MinValue
+
+function Get-CheckinVersionCode($list) {
+    if ($script:CheckinVerCode -gt 0) { return $script:CheckinVerCode }
+    $t = $list | Where-Object { $_.url -match '^https://www\.doubao\.com/' } | Select-Object -First 1
+    if (-not $t) { return 0 }
+    $ws = Connect-Cdp $t.webSocketDebuggerUrl
+    try {
+        $r = Eval-InPage $ws 'navigator.userAgent'
+        $ua = ''
+        if ($r.result -and $r.result.result) { $ua = [string]$r.result.result.value }
+        if ($ua -match 'SamanthaDoubao/(\d+)\.(\d+)\.(\d+)') {
+            $script:CheckinVerCode = [int]$matches[1] * 10000 + [int]$matches[2] * 100 + [int]$matches[3]
+        }
+    } finally {
+        try { $ws.Dispose() } catch { }
+    }
+    return $script:CheckinVerCode
+}
+
+function Get-CheckinQuery([int]$code) {
+    $parts = @(
+        ('version_code=' + $code)
+        'language=zh'
+        'device_platform=web'
+        'doubao_device_platform=web'
+        'aid=497858'
+        'real_aid=497858'
+        'pkg_type=release_version'
+        'pc_version=2.38.20'
+        'doubao_pc_version=5.72.66'
+        'samantha_web=1'
+        'web_platform=desktop'
+        'use-olympus-account=1'
+        'web_tab_id=0'
+    )
+    return ($parts -join '&')
+}
+
+function Invoke-DoubaoCheckin($list) {
+    $result = [pscustomobject]@{ State = 'error'; Reward = 0; Days = 0; Total = 0; Message = '' }
+    $code = Get-CheckinVersionCode $list
+    if ($code -le 0) { $result.Message = '无法获取客户端版本'; return $result }
+    $t = $list | Where-Object { $_.url -match '^https://www\.doubao\.com/' } | Select-Object -First 1
+    if (-not $t) { $result.Message = '没有可用的豆包页面上下文'; return $result }
+    $expr = $CheckinJs.Replace('__QS__', (Get-CheckinQuery $code))
+    $ws = Connect-Cdp $t.webSocketDebuggerUrl
+    $raw = ''
+    try {
+        $r = Eval-InPage $ws $expr $true
+        if ($r.result -and $r.result.result) { $raw = [string]$r.result.result.value }
+    } catch {
+        $result.Message = $_.Exception.Message
+        return $result
+    } finally {
+        try { $ws.Dispose() } catch { }
+    }
+    if (-not $raw) { $result.Message = '签到接口无返回'; return $result }
+    $o = $null
+    try { $o = $raw | ConvertFrom-Json } catch { $result.Message = '返回解析失败'; return $result }
+    $result.State = [string]$o.state
+    if ($o.days) { $result.Days = [int]$o.days }
+    if ($o.reward) { $result.Reward = [int]$o.reward }
+    if ($o.total) { $result.Total = [int]$o.total }
+    if ($o.code) { $result.Message = 'code ' + $o.code }
+    if ($o.message) { $result.Message = [string]$o.message }
+    return $result
+}
+
+function Save-CheckinState([string]$state, $r) {
+    $obj = [ordered]@{
+        date    = (Get-Date -Format 'yyyy-MM-dd')
+        state   = $state
+        reward  = $r.Reward
+        days    = $r.Days
+        total   = $r.Total
+        message = $r.Message
+        at      = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    }
+    $tmp = $checkinF + '.tmp'
+    try {
+        ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding utf8
+        Move-Item -LiteralPath $tmp -Destination $checkinF -Force
+    } catch { Write-Log ('checkin state write failed: ' + $_.Exception.Message) }
+}
+
+function Initialize-Checkin {
+    $script:CheckinHandled = ''
+    $script:CheckinNext = [DateTime]::MinValue
+    if (-not $script:CheckinEnabled) { return }
+    $today = (Get-Date).Date
+    $due = $today.AddHours($script:CheckinHour)
+    if (Test-Path -LiteralPath $checkinF) {
+        try {
+            $st = Get-Content -LiteralPath $checkinF -Raw | ConvertFrom-Json
+            if ($st.date -eq (Get-Date -Format 'yyyy-MM-dd')) {
+                $script:CheckinHandled = [string]$st.date
+                $script:CheckinNext = $due.AddDays(1)
+                Write-Log ('checkin: 今日已处理（' + $st.state + '），下次 ' + $script:CheckinNext.ToString('MM-dd HH:mm'))
+                return
+            }
+        } catch { }
+    }
+    if ((Get-Date) -lt $due) {
+        $script:CheckinNext = $due
+        Write-Log ('checkin: 计划 ' + $due.ToString('MM-dd HH:mm'))
+    }
+}
+
 function Format-Reset([string]$endTime) {
     if (-not $endTime) { return '—' }
     try {
@@ -685,7 +843,7 @@ function Get-ModelParts([string]$m) {
 }
 
 # ---------- 版本 / 更新检查 / 低额度提醒 ----------
-$script:Version    = '1.3.3'
+$script:Version    = '1.3.4'
 $script:UpdateNote = ''
 $script:UpdateAt   = [DateTime]::MinValue
 $script:AlertLevel = ''
@@ -997,6 +1155,26 @@ function Invoke-DaemonCmd([string]$action) {
             $script:QuotaNext = [DateTime]::MinValue
             Write-Log 'cmd -> resume'
         }
+        'checkin' {
+            Write-Log 'cmd -> checkin'
+            try {
+                $l = (Invoke-WebRequest -Uri $CdpList -UseBasicParsing -TimeoutSec 3).Content | ConvertFrom-Json
+                $r = Invoke-DoubaoCheckin $l
+                Write-Log ('checkin -> ' + $r.State + ' reward=' + $r.Reward + ' 天=' + $r.Days + ' ' + $r.Message)
+                if ($r.State -eq 'claimed' -or $r.State -eq 'already') {
+                    $script:CheckinHandled = (Get-Date -Format 'yyyy-MM-dd')
+                    Save-CheckinState $r.State $r
+                    if ($r.State -eq 'claimed') {
+                        Show-Toast '豆包签到' ('已领取 ' + $r.Reward + ' 额度，连续 ' + $r.Days + ' 天')
+                        $script:QuotaNext = [DateTime]::MinValue
+                    } else {
+                        Show-Toast '豆包签到' ('今日已签到，连续 ' + $r.Days + ' 天')
+                    }
+                } else {
+                    Show-Toast '豆包签到' ('未完成：' + $r.State + ' ' + $r.Message)
+                }
+            } catch { Write-Log ('checkin cmd error: ' + $_.Exception.Message) }
+        }
         'export' {
             Export-HistoryCsv
             Write-Log 'cmd -> export'
@@ -1042,6 +1220,7 @@ function Invoke-DaemonCmd([string]$action) {
 # ---------- 主循环 ----------
 Write-Log "daemon start (pid=$PID)"
 Initialize-Daily
+Initialize-Checkin
 $script:Stats = Get-UsageStats
 
 while ($true) {
@@ -1121,6 +1300,42 @@ while ($true) {
                     Write-TextAtomic $dataF ($nj | ConvertFrom-Json | ConvertTo-Json -Depth 6) $false
                 }
             } catch { }
+        }
+    }
+
+    # ---- 豆包每日签到 ----
+    if ($script:CheckinEnabled -and -not $script:Paused -and (Get-Date) -ge $script:CheckinNext) {
+        $todayStr = Get-Date -Format 'yyyy-MM-dd'
+        $dueNext  = (Get-Date).Date.AddHours($script:CheckinHour).AddDays(1)
+        if ($script:CheckinHandled -eq $todayStr) {
+            $script:CheckinNext = $dueNext
+        } else {
+            $r = Invoke-DoubaoCheckin $list
+            if ($r.State -eq 'claimed') {
+                Write-Log ('checkin -> claimed +' + $r.Reward + ' 天=' + $r.Days + ' 累计=' + $r.Total)
+                Show-Toast '豆包签到' ('已领取 ' + $r.Reward + ' 额度，连续 ' + $r.Days + ' 天')
+                $script:CheckinHandled = $todayStr
+                Save-CheckinState 'claimed' $r
+                $script:QuotaNext = [DateTime]::MinValue
+            } elseif ($r.State -eq 'already') {
+                Write-Log ('checkin -> 今日已签到 天=' + $r.Days + ' 累计=' + $r.Total)
+                $script:CheckinHandled = $todayStr
+                Save-CheckinState 'already' $r
+            } elseif ($r.State -eq 'no-task') {
+                Write-Log 'checkin -> 活动不存在（未登录或活动下线）'
+                $script:CheckinHandled = $todayStr
+                Save-CheckinState 'no-task' $r
+            } else {
+                $script:CheckinTries++
+                Write-Log ('checkin error (' + $script:CheckinTries + '): ' + $r.State + ' ' + $r.Message)
+                if ($script:CheckinTries -ge 12) {
+                    $script:CheckinHandled = $todayStr
+                    Save-CheckinState 'failed' $r
+                } else {
+                    $script:CheckinNext = (Get-Date).AddMinutes(30)
+                }
+            }
+            if ($script:CheckinHandled -eq $todayStr) { $script:CheckinNext = $dueNext }
         }
     }
 

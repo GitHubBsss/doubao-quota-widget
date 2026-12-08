@@ -7,6 +7,7 @@
   resume    恢复采样
   refresh   立即刷新一次额度
   export    导出 quota-history.csv
+  checkin   立即执行一次豆包每日签到
   report    生成并打开 dashboard.html 用量报表（同时更新 weekly-report.md）
   open      打开程序目录
   restart   重启守护进程（改代码后用）
@@ -127,6 +128,9 @@ switch ($Action.Trim().ToLower()) {
     }
     'export' {
         if (Send-Cmd 'export') { Write-Host ('已导出: ' + $csvF) }
+    }
+    'checkin' {
+        if (Send-Cmd 'checkin') { Write-Host '已触发签到，结果见通知与 daemon.log' }
     }
     'report' {
         $before = [datetime]::MinValue
