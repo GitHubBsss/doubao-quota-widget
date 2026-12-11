@@ -20,9 +20,10 @@ $checkinF    = Join-Path $here 'checkin.json'
 $dashF       = Join-Path $here 'dashboard.html'
 $reportF     = Join-Path $here 'weekly-report.md'
 $CdpList     = 'http://127.0.0.1:9222/json/list'
-$PollMs      = 2500
+$PollMs      = 5000
 $QuotaSec    = 30      # 额度刷新间隔（秒）
 $MaxSamples  = 2880    # 历史采样上限（30 秒一次 = 24 小时）
+$MaxMemMB    = 400     # 常驻内存上限，超过后退出，由看门狗重启
 $OpenUrl     = 'https://www.doubao.com/member/quota-management?locale=zh&platform=desktop'
 
 # ---------- 单实例保护 ----------
@@ -1225,6 +1226,15 @@ Initialize-Checkin
 $script:Stats = Get-UsageStats
 
 while ($true) {
+    # 常驻内存自检
+    try {
+        $wsMB = [math]::Round((Get-Process -Id $PID).WorkingSet64 / 1MB)
+        if ($wsMB -gt $MaxMemMB) {
+            Write-Log "memory $wsMB MB exceeds $MaxMemMB MB, exit for watchdog restart"
+            break
+        }
+    } catch { }
+
     # 命令行 / 外部脚本投递的命令
     try {
         if (Test-Path -LiteralPath $cmdF) {
